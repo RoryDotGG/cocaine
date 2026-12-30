@@ -1,0 +1,10 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ "${1:-}" == "-g" ]]; then
+  # Same whitespace as the real pmset on macOS 27.
+  printf 'System-wide power settings:\n SleepDisabled\t\t%s\n' "$(<"$COCAINE_TEST_STATE")"
+  exit 0
+fi
+
+printf '%s' "$3" >"$COCAINE_TEST_STATE"

@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ "${1:-}" == "-v" ]]; then
+  exit 0
+fi
+
+if [[ "${1:-}" == "-n" ]]; then
+  shift
+  [[ -z "${COCAINE_TEST_SUDO_STATUS:-}" ]] || exit "$COCAINE_TEST_SUDO_STATUS"
+fi
+exec "$@"

@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+
+printf '%s\n' "$@" >"$COCAINE_TEST_ARGS"
+/bin/sleep "${COCAINE_TEST_DELAY:-0}"
+exit "${COCAINE_TEST_STATUS:-0}"

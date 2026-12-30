@@ -1,0 +1,172 @@
+#!/bin/bash
+set -euo pipefail
+
+readonly version=1.0.0
+readonly lock_dir=/private/tmp/cocaine.lock
+guard_pid=""
+
+usage() {
+  cat <<'USAGE'
+Usage: cocaine [caffeinate options] [command [arguments]]
+       cocaine --doctor | --help | --version
+
+caffeinate, but the Mac also stays awake with the lid closed.
+Runs until you press Ctrl-C, or until the command or -t timeout ends,
+then turns normal lid sleep back on. Needs sudo to change the setting.
+
+  --doctor   Check for a sleep override left behind by a crash, and offer to reset it
+  --help     Show this help
+  --version  Show the version
+
+Everything else goes to caffeinate unchanged; see man caffeinate.
+USAGE
+}
+
+# pmset separates the name and value with tabs, not spaces.
+sleep_is_disabled() {
+  /usr/bin/pmset -g | /usr/bin/grep -q '^[[:space:]]*SleepDisabled[[:space:]]*1$'
+}
+
+session_is_active() {
+  local session_pid
+
+  [[ -r "$lock_dir/pid" ]] || return 1
+  IFS= read -r session_pid <"$lock_dir/pid"
+  [[ "$session_pid" =~ ^[0-9]+$ ]] && /bin/kill -0 "$session_pid" 2>/dev/null
+}
+
+remove_stale_lock() {
+  if [[ -d "$lock_dir" && ! -L "$lock_dir" ]]; then
+    /bin/rm -f "$lock_dir/ready" "$lock_dir/keep" "$lock_dir/pid"
+    /bin/rmdir "$lock_dir" 2>/dev/null || true
+  elif [[ -e "$lock_dir" || -L "$lock_dir" ]]; then
+    /bin/rm -f "$lock_dir"
+  fi
+}
+
+doctor() {
+  local answer
+  local disabled=0
+
+  sleep_is_disabled && disabled=1
+
+  if session_is_active; then
+    if [[ "$disabled" == "1" ]]; then
+      echo "cocaine doctor: OK; an active session owns the sleep override"
+      return
+    fi
+    echo "cocaine doctor: active session found, but lid sleep is not disabled" >&2
+    return 1
+  fi
+
+  if [[ "$disabled" == "0" && ! -e "$lock_dir" && ! -L "$lock_dir" ]]; then
+    echo "cocaine doctor: OK; normal sleep is enabled and no stale state exists"
+    return
+  fi
+
+  echo "cocaine doctor: stale state found"
+  [[ "$disabled" == "0" ]] || echo "  SleepDisabled is 1 with no active cocaine session"
+  [[ ! -e "$lock_dir" && ! -L "$lock_dir" ]] || echo "  Stale lock: $lock_dir"
+  printf 'Reset normal sleep and clear stale state? [y/N] '
+  if ! IFS= read -r answer || [[ ! "$answer" =~ ^[Yy]$ ]]; then
+    echo "No changes made"
+    return 1
+  fi
+
+  [[ "$disabled" == "0" ]] || /usr/bin/sudo /usr/bin/pmset -a disablesleep 0
+  remove_stale_lock
+  if sleep_is_disabled || [[ -e "$lock_dir" || -L "$lock_dir" ]]; then
+    echo "cocaine doctor: reset incomplete; inspect the state above" >&2
+    return 1
+  fi
+  echo "Normal sleep restored; stale state cleared"
+}
+
+busy() {
+  if session_is_active; then
+    echo "cocaine: another session is already controlling lid sleep" >&2
+  else
+    echo "cocaine: a previous session did not clean up; run cocaine --doctor" >&2
+  fi
+  exit 75
+}
+
+case "${1:-}" in
+--doctor)
+  doctor
+  exit
+  ;;
+--help)
+  usage
+  exit
+  ;;
+--version)
+  echo "cocaine $version"
+  exit
+  ;;
+esac
+
+[[ ! -e "$lock_dir" ]] || busy
+
+if sleep_is_disabled; then
+  echo "cocaine: lid sleep was already off, so it will stay off; cocaine --doctor resets it" >&2
+  exec /usr/bin/caffeinate "$@"
+fi
+
+if ! /bin/mkdir "$lock_dir"; then
+  busy
+fi
+
+cleanup() {
+  /bin/rm -f "$lock_dir/keep"
+  if [[ -n "$guard_pid" ]]; then
+    wait "$guard_pid" || true
+  else
+    /bin/rm -f "$lock_dir/pid"
+    /bin/rmdir "$lock_dir" 2>/dev/null || true
+  fi
+}
+
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+: >"$lock_dir/keep"
+printf '%s\n' "$$" >"$lock_dir/pid"
+/usr/bin/sudo -v
+
+/usr/bin/sudo -n /bin/sh -c '
+  set -eu
+  lock_dir=$1
+  parent_pid=$2
+
+  cleanup() {
+    /usr/bin/pmset -a disablesleep 0
+    /bin/rm -f "$lock_dir/ready" "$lock_dir/keep" "$lock_dir/pid"
+    /bin/rmdir "$lock_dir" 2>/dev/null || true
+  }
+
+  trap cleanup EXIT
+  trap "exit 129" HUP
+  trap "exit 130" INT
+  trap "exit 143" TERM
+
+  /usr/bin/pmset -a disablesleep 1
+  /usr/bin/touch "$lock_dir/ready"
+  while [ -e "$lock_dir/keep" ] && /bin/kill -0 "$parent_pid" 2>/dev/null; do
+    /bin/sleep 1
+  done
+' cocaine-guard "$lock_dir" "$$" &
+guard_pid=$!
+
+while [[ ! -e "$lock_dir/ready" ]]; do
+  if ! /bin/kill -0 "$guard_pid" 2>/dev/null; then
+    wait "$guard_pid" || true
+    guard_pid=""
+    exit 1
+  fi
+  /bin/sleep 0.05
+done
+
+/usr/bin/caffeinate "$@"
